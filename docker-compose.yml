@@ -1,37 +1,102 @@
 # Caddy Docker Proxy - Reverse Proxy Infrastructure
-# Run this FIRST before any WordPress sites
-# Usage: docker compose up -d
-# After changing this file, apply it with `docker compose up -d`
+# Run this FIRST before any WordPress sites (but after prd-web-eu1-01-crowdsec, which creates the crowdsec network)
+# Usage: docker compose build && docker compose up -d
+# After changing this file, apply it with `docker compose up -d` (add `build` first if the Dockerfile changed)
 # (never `restart`, which does not apply compose changes; never `down`, which removes the shared caddy network)
 
 networks:
   caddy:
     name: caddy
     driver: bridge
+  # Created by the prd-web-eu1-01-crowdsec repo: caddy reaches the CrowdSec LAPI at http://crowdsec:8080
+  crowdsec:
+    name: crowdsec
+    external: true
+  # Docker API, shared only by caddy and docker-socket-proxy; internal: no route to the outside
+  docker-api:
+    name: docker-api
+    internal: true
 
 volumes:
   caddy_data:
   caddy_config:
 
 services:
+  # The Docker socket is mounted only here: :ro on the socket does not limit the API (anyone who can
+  # reach it can still create a privileged container), so caddy talks to this proxy, which allows only reads
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:v0.5.0
+    container_name: docker-socket-proxy
+    restart: unless-stopped
+    environment:
+      # Read-only endpoints caddy-docker-proxy needs; a missing one shows up as 403 in caddy's logs
+      - CONTAINERS=1
+      - NETWORKS=1
+      - INFO=1
+      - SERVICES=1
+      - TASKS=1
+      - EVENTS=1
+      # No POST/PUT/DELETE at all
+      - POST=0
+      # docker-api is IPv4-only: listen on IPv4 only, so haproxy also starts on hosts without IPv6
+      - DISABLE_IPV6=1
+    networks:
+      - docker-api
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
   caddy:
-    image: lucaslorentz/caddy-docker-proxy:2.13-alpine
+    # Custom image built from ./Dockerfile (caddy-docker-proxy + crowdsec bouncer + cloudflare ip)
+    build: .
+    image: prd-web-eu1-01/caddy:local
     container_name: caddy
     restart: unless-stopped
+    depends_on:
+      - docker-socket-proxy
     ports:
       - "80:80"
       - "443:443"
       - "443:443/udp"  # HTTP/3 support
     environment:
       - CADDY_INGRESS_NETWORKS=caddy
+      # Docker API through the socket proxy (no socket mounted on caddy)
+      - DOCKER_HOST=tcp://docker-socket-proxy:2375
+      # Read by Caddy itself through the {$CROWDSEC_BOUNCER_KEY} placeholder in the crowdsec label below
+      - CROWDSEC_BOUNCER_KEY=${CROWDSEC_BOUNCER_KEY:?set CROWDSEC_BOUNCER_KEY in .env (see bin/setup in prd-web-eu1-01-crowdsec)}
     networks:
       - caddy
+      - crowdsec
+      - docker-api
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - caddy_data:/data
       - caddy_config:/config
       # Cloudflare Origin Certificate for *.alpacode.it (alpacode-origin.pem / .key), files kept only on the server, never in git; add a caddy.tls label pointing to /certs only after these files exist, or the whole proxy config fails to load
+      # aop-ca.pem (Cloudflare Authenticated Origin Pulls CA) will go here too, with the same rule
       - ./certs:/certs:ro
+      # Access logs (JSON, rolled by caddy itself), read by CrowdSec
+      - /var/log/caddy:/var/log/caddy
     labels:
       # Global Caddy options (applied to all sites)
       caddy.email: ${ACME_EMAIL:-admin@example.com}
+      # Real visitor IP: trust Cloudflare's ranges (kept up to date by caddy-cloudflare-ip) and read CF-Connecting-IP
+      caddy.servers.trusted_proxies: cloudflare
+      caddy.servers.client_ip_headers: CF-Connecting-IP
+      # CrowdSec bouncer: $$ is compose's escape, the label holds {$CROWDSEC_BOUNCER_KEY} and Caddy resolves it from the env
+      caddy.crowdsec.api_url: http://crowdsec:8080
+      caddy.crowdsec.api_key: "{$$CROWDSEC_BOUNCER_KEY}"
+      caddy.crowdsec.ticker_interval: 15s
+      # Required: the plugin registers the crowdsec directive without a default order
+      caddy.order: crowdsec first
+
+      # Snippet every site imports with the label `caddy.import: hardening`
+      caddy_1: (hardening)
+      caddy_1.crowdsec: ""
+      # Named logger, shared by all sites: one file for CrowdSec to read
+      caddy_1.log: access-log
+      caddy_1.log.output: file /var/log/caddy/access.log
+      caddy_1.log.output.roll_size: 50MiB
+      caddy_1.log.output.roll_keep: 5
+      caddy_1.log.format: json
+      caddy_1.header.X-Content-Type-Options: nosniff
+      caddy_1.header.Referrer-Policy: strict-origin-when-cross-origin
+      caddy_1.header.-Server: ""
